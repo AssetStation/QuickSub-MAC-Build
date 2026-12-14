@@ -7,6 +7,7 @@ import json
 import warnings
 import os
 import subprocess
+import tempfile
 import traceback
 
 # Prevent OpenMP runtime conflict crashes
@@ -16,7 +17,6 @@ os.environ["OMP_NUM_THREADS"] = "1"
 # Force UTF-8 encoding for Python subprocesses
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
-# Get the directory where this script/engine lives (the tools folder)
 # Get the directory where this script/engine lives (the tools folder)
 IS_FROZEN = getattr(sys, 'frozen', False)
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if IS_FROZEN else __file__))
@@ -35,6 +35,24 @@ for _ in range(5):
 
 SCRIPT_DIR = FOUND_TOOLS_DIR if FOUND_TOOLS_DIR else os.path.dirname(BASE_DIR)
 
+def get_quicksub_user_data_dir():
+    """Returns the writable per-user QuickSubPro data directory."""
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/QuickSubPro")
+    return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickSubPro")
+
+def is_dir_writable(dir_path):
+    """Checks if a directory exists or can be created and written to."""
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+        probe = os.path.join(dir_path, f".write_test_{os.getpid()}")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
 # Add the local tools folder to PATH so whisper can find the local ffmpeg.exe
 if sys.platform == "darwin":
     mac_bin_dir = os.path.join(SCRIPT_DIR, "mac")
@@ -44,11 +62,14 @@ else:
     win_bin_dir = os.path.join(SCRIPT_DIR, "win")
     if win_bin_dir not in os.environ.get("PATH", ""):
         os.environ["PATH"] += os.pathsep + win_bin_dir
-    # Check potential CUDA DLL locations (embedded cuda folder, win/dlls, or pip nvidia packages)
+    # Check potential CUDA DLL locations (explicit override, embedded cuda folder, user-data fallback, win/dlls, or pip nvidia packages)
     cuda_dirs = [
+        os.environ.get("QUICKSUB_CUDA_DIR", ""),
         os.path.join(EXE_DIR, "cuda"),
         os.path.join(SCRIPT_DIR, "win", "engine", "cuda"),
         os.path.join(SCRIPT_DIR, "win", "cuda"),
+        os.path.join(get_quicksub_user_data_dir(), "cuda"),
+        os.path.join(tempfile.gettempdir(), "QuickSubPro_cuda"),
         os.path.join(SCRIPT_DIR, "win", "dlls"),
     ]
     if not IS_FROZEN:
@@ -171,6 +192,7 @@ def unseal_device_identity():
 
 def get_hardware_id():
     import platform
+    import hashlib
     try:
         if platform.system() == 'Windows':
             out = subprocess.check_output(['powershell', '-NoProfile', '-Command', '(Get-CimInstance Win32_BaseBoard).SerialNumber'], stderr=subprocess.DEVNULL)
@@ -473,13 +495,28 @@ def is_model_complete(models_dir):
                 has_config = True
     return has_bin and has_config
 
+def get_safe_models_dir():
+    """Returns a complete or writable models directory, falling back to per-user AppData when installed in Program Files."""
+    candidates = [
+        os.path.join(SCRIPT_DIR, "models"),
+        os.path.join(get_quicksub_user_data_dir(), "models"),
+        os.path.join(tempfile.gettempdir(), "QuickSubPro_models"),
+    ]
+    for cand in candidates:
+        if is_model_complete(cand):
+            return cand
+    for cand in candidates:
+        if is_dir_writable(cand):
+            return cand
+    return candidates[0]
+
 def cleanup_partial_models(models_dir):
     """Safely cleans up any temporary, incomplete, or corrupted model files."""
     try:
         if not os.path.isdir(models_dir):
             return
         # 1. Remove all .incomplete files
-        for root, dirs, files in os.walk(models_dir, topdown=False):
+        for root, _, files in os.walk(models_dir, topdown=False):
             for f in files:
                 if f.endswith(".incomplete") or f.endswith(".tmp"):
                     try:
@@ -669,7 +706,7 @@ def extract_audio(input_file, start_time, duration, output_wav):
         return False
 
 def get_dynamic_silences(wav_path, min_duration=0.3):
-    import wave, struct, math
+    import wave
     try:
         import numpy as np
         with wave.open(wav_path, 'rb') as wf:
@@ -719,7 +756,7 @@ def get_dynamic_silences(wav_path, min_duration=0.3):
                 silences.append((silence_start_idx * 0.05, len(rms_values) * 0.05))
                 
         return silences
-    except Exception as e:
+    except Exception:
         return []
 
 def generate_captions(config):
@@ -765,7 +802,7 @@ def generate_captions(config):
             
         # 2. Transcribe
         print("[PROGRESS: 20]", flush=True)
-        models_dir = os.path.join(SCRIPT_DIR, "models")
+        models_dir = get_safe_models_dir()
         
         # Ensure model is fully downloaded and valid with live progress and network safety
         model_ok, dl_err = ensure_ai_model(models_dir)
@@ -1044,8 +1081,6 @@ def generate_captions(config):
                 original_text = seg.text
                 cleaned_text = clean_hindi_segment(original_text)
                 if cleaned_text != original_text:
-                    # Create a modified segment with cleaned text
-                    seg._text = cleaned_text if hasattr(seg, '_text') else None
                     # Use a wrapper approach since Segment objects may be read-only
                     class CleanedSegment:
                         def __init__(self, original, new_text):
@@ -1209,7 +1244,7 @@ def generate_captions(config):
                                             new_words_obj = []
                                             
                                             def naive_romanize(word):
-                                                consonants = {'क':'k','ख':'kh','ग':'g','घ':'gh','ङ':'n','च':'ch','छ':'chh','ज':'j','झ':'jh','ञ':'n','ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n','त':'t','थ':'th','द':'d','ध':'dh','न':'n','प':'p','फ':'f','ब':'b','भ':'bh','म':'m','य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h','क्ष':'ksh','त्र':'tr','ज्ञ':'gy','श्र':'shr','क़':'q','ख़':'kh','ग़':'g','ज़':'z','ड़':'d','ढ़':'dh','फ़':'f'}
+                                                consonants = {'क':'k','ख':'kh','ग':'g','घ':'gh','ङ':'n','च':'ch','छ':'chh','ज':'j','झ':'jh','ञ':'n','ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n','त':'t','थ':'th','द':'d','ध':'dh','न':'n','प':'p','फ':'f','ब':'b','भ':'bh','म':'m','य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h','क़':'q','ख़':'kh','ग़':'g','ज़':'z','ड़':'d','ढ़':'dh','फ़':'f'}
                                                 vowels = {'अ':'a','आ':'aa','इ':'i','ई':'ee','उ':'u','ऊ':'oo','ऋ':'ri','ए':'e','ऐ':'ai','ओ':'o','औ':'au','अं':'an','अः':'ah','ऑ':'o','ॉ':'o'}
                                                 matras = {'ा':'aa','ि':'i','ी':'ee','ु':'u','ू':'oo','ृ':'ri','े':'e','ै':'ai','ो':'o','ौ':'au','ं':'n','ः':'h','ँ':'n','्':'','़':''}
                                                 res = []
@@ -1531,38 +1566,37 @@ def generate_captions(config):
             raw_words = cleaned_words
             
         # VAD silence trim fix
-        if True:
-            min_silence = max(0.3, max_gap_seconds * 0.8)
-            silences = get_dynamic_silences(temp_wav, min_duration=min_silence)
-            adjusted_silences = [(max(0.0, s_start - pad), max(0.0, s_end - pad)) for s_start, s_end in silences]
-            
-            for w in raw_words:
-                for s_start, s_end in adjusted_silences:
-                    word_start = w['start']
-                    word_end = w['end']
+        min_silence = max(0.3, max_gap_seconds * 0.8)
+        silences = get_dynamic_silences(temp_wav, min_duration=min_silence)
+        adjusted_silences = [(max(0.0, s_start - pad), max(0.0, s_end - pad)) for s_start, s_end in silences]
+        
+        for w in raw_words:
+            for s_start, s_end in adjusted_silences:
+                word_start = w['start']
+                word_end = w['end']
+                
+                if word_start >= s_start and word_end <= s_end:
+                    w['start'] = s_end
+                    w['end'] = max(s_end + 0.1, word_end)
+                    continue
                     
-                    if word_start >= s_start and word_end <= s_end:
-                        w['start'] = s_end
-                        w['end'] = max(s_end + 0.1, word_end)
-                        continue
-                        
-                    if s_start > word_start and s_end < word_end:
-                        dur_before = s_start - word_start
-                        dur_after = word_end - s_end
-                        if dur_before > dur_after:
-                            w['end'] = s_start
-                        else:
-                            w['start'] = s_end
-                        continue
-                        
-                    if word_start >= s_start and word_start < s_end:
-                        w['start'] = s_end
-                        
-                    if word_end > s_start and word_end <= s_end:
+                if s_start > word_start and s_end < word_end:
+                    dur_before = s_start - word_start
+                    dur_after = word_end - s_end
+                    if dur_before > dur_after:
                         w['end'] = s_start
-                        
-                if w['end'] <= w['start']:
-                    w['end'] = w['start'] + 0.1
+                    else:
+                        w['start'] = s_end
+                    continue
+                    
+                if word_start >= s_start and word_start < s_end:
+                    w['start'] = s_end
+                    
+                if word_end > s_start and word_end <= s_end:
+                    w['end'] = s_start
+                    
+            if w['end'] <= w['start']:
+                w['end'] = w['start'] + 0.1
 
         print("[STATUS: Formatting Captions...]", flush=True)
         print("[PROGRESS: 90]", flush=True)
@@ -1572,7 +1606,7 @@ def generate_captions(config):
 
             # Only run transliteration if there are actually Devanagari characters
             if any(has_devanagari(w['word']) for w in raw_words):
-                import urllib.request, urllib.parse, difflib, string
+                import urllib.request, urllib.parse, string
                 
                 consonants = {
                     'क':'k', 'ख':'kh', 'ग':'g', 'घ':'gh', 'ङ':'n',
@@ -1581,7 +1615,6 @@ def generate_captions(config):
                     'त':'t', 'थ':'th', 'द':'d', 'ध':'dh', 'न':'n',
                     'प':'p', 'फ':'f', 'ब':'b', 'भ':'bh', 'म':'m',
                     'य':'y', 'र':'r', 'ल':'l', 'व':'v', 'श':'sh', 'ष':'sh', 'स':'s', 'ह':'h',
-                    'क्ष':'ksh', 'त्र':'tr', 'ज्ञ':'gy', 'श्र':'shr',
                     'क़':'q', 'ख़':'kh', 'ग़':'g', 'ज़':'z', 'ड़':'d', 'ढ़':'dh', 'फ़':'f'
                 }
                 vowels = {'अ':'a', 'आ':'aa', 'इ':'i', 'ई':'ee', 'उ':'u', 'ऊ':'oo', 'ऋ':'ri', 'ए':'e', 'ऐ':'ai', 'ओ':'o', 'औ':'au', 'अं':'an', 'अः':'ah', 'ऑ':'o', 'ॉ':'o'}
@@ -1786,6 +1819,17 @@ def generate_captions(config):
                 
         if current_chunk:
             emit_caption(current_chunk)
+            
+        # Prevent consecutive captions from overlapping (e.g. when short words are extended to 0.35s)
+        for i in range(len(captions) - 1):
+            nxt_start = captions[i + 1]['start']
+            if nxt_start > captions[i]['start'] and captions[i]['end'] > nxt_start:
+                captions[i]['end'] = nxt_start
+                for cw in captions[i].get('words', []):
+                    if cw['end'] > nxt_start:
+                        cw['end'] = nxt_start
+                    if cw['start'] >= cw['end']:
+                        cw['start'] = max(captions[i]['start'], round(cw['end'] - 0.05, 2))
             
         # Actually fill the timeline gaps visually by extending caption end times (only across short conversational gaps)
         if fill_silence_gaps and len(captions) > 1:
